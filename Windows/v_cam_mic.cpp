@@ -19,6 +19,8 @@
 #ifdef _WIN32
 #include <io.h>
 #include <fcntl.h>
+#else
+#include <unistd.h>
 #endif
 
 extern "C" {
@@ -508,33 +510,51 @@ public:
     bool initialize(const std::string& input_url) {
         input_url_ = input_url;
         avformat_network_init();
-        
+
         std::cout << "正在打开: " << input_url << std::endl;
-        
-        // 设置更宽松的网络选项
-        av_dict_set(&options_, "rw_timeout", "10000000", 0);
-        av_dict_set(&options_, "stimeout", "10000000", 0);
-        av_dict_set(&options_, "reconnect", "1", 0);
-        av_dict_set(&options_, "buffer_size", "2048000", 0);
-        av_dict_set(&options_, "max_delay", "500000", 0);
-        
-        int ret = avformat_open_input(&format_ctx_, input_url.c_str(), nullptr, &options_);
+
+        // 检测是否为管道输入
+        bool is_pipe = (input_url == "pipe:");
+
+        if (is_pipe) {
+            std::cout << "检测到管道输入，配置从stdin读取..." << std::endl;
+
+            // Windows下设置二进制模式
+#ifdef _WIN32
+            _setmode(_fileno(stdin), _O_BINARY);
+#endif
+
+            // 设置管道选项
+            av_dict_set(&options_, "timeout", "1000000", 0);  // 1秒超时
+        } else {
+            // 设置更宽松的网络选项
+            av_dict_set(&options_, "rw_timeout", "10000000", 0);
+            av_dict_set(&options_, "stimeout", "10000000", 0);
+            av_dict_set(&options_, "reconnect", "1", 0);
+            av_dict_set(&options_, "buffer_size", "2048000", 0);
+            av_dict_set(&options_, "max_delay", "500000", 0);
+        }
+
+        // 对于管道输入，使用"pipe:"协议；否则使用原始URL
+        const char* url_to_open = is_pipe ? "pipe:" : input_url.c_str();
+
+        int ret = avformat_open_input(&format_ctx_, url_to_open, nullptr, &options_);
         if (ret < 0) {
             char error_buf[256];
             av_strerror(ret, error_buf, sizeof(error_buf));
             std::cerr << "无法打开输入: " << error_buf << std::endl;
             return false;
         }
-        
+
         std::cout << "正在分析流信息..." << std::endl;
         ret = avformat_find_stream_info(format_ctx_, nullptr);
         if (ret < 0) {
             std::cerr << "无法获取流信息" << std::endl;
             return false;
         }
-        
+
         av_dump_format(format_ctx_, 0, input_url.c_str(), 0);
-        
+
         if (!find_and_open_streams()) {
             std::cerr << "未找到可用的视频或音频流" << std::endl;
             return false;
@@ -550,14 +570,14 @@ public:
         } else if (audio_dec_ctx_) {
             audio_initialized_ = true;
         }
-        
+
         std::cout << "初始化成功!" << std::endl;
         std::cout << "视频: " << video_dec_ctx_->width << "x" << video_dec_ctx_->height << std::endl;
         if (audio_dec_ctx_) {
             std::cout << "音频: " << audio_dec_ctx_->sample_rate << "Hz" << std::endl;
         }
         std::cout << "硬件加速: " << (use_hw_acceleration_ ? "启用" : "禁用") << std::endl;
-        
+
         return true;
     }
     
@@ -1266,32 +1286,80 @@ void setup_console_handler() {
 
 void print_usage(const char* program_name) {
     std::cout << "用法: " << program_name << " <输入文件或URL>" << std::endl;
+    std::cout << "       " << program_name << "           (从管道读取)" << std::endl;
+    std::cout << std::endl;
     std::cout << "示例:" << std::endl;
     std::cout << "  " << program_name << " input.mp4" << std::endl;
     std::cout << "  " << program_name << " http://example.com/stream.m3u8" << std::endl;
+    std::cout << std::endl;
+    std::cout << "管道输入:" << std::endl;
+    std::cout << "  ffmpeg -re -i input.mp4 -f mpeg - | " << program_name << std::endl;
+    std::cout << "  ffmpeg -re -i input.mp4 -vf scale=1280:720 - | " << program_name << std::endl;
 }
 
 int main(int argc, char* argv[]) {
     SetConsoleOutputCP(65001);
-    
+
     setup_signal_handlers();
 #ifdef _WIN32
     setup_console_handler();
 #endif
-    
-    if (argc < 2) {
-        print_usage(argv[0]);
-        return 1;
+
+    std::string input_url;
+
+    // 检测是否为管道输入
+    bool is_pipe_input = false;
+
+#ifdef _WIN32
+    // Windows: 检测stdin是否是管道或重定向
+    HANDLE hStdIn = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD mode;
+    if (GetConsoleMode(hStdIn, &mode)) {
+        // 是控制台输入，不是管道
+        is_pipe_input = false;
+    } else {
+        // 不是控制台，可能是管道或文件
+        DWORD type = GetFileType(hStdIn);
+        if (type == FILE_TYPE_PIPE || type == FILE_TYPE_CHAR) {
+            is_pipe_input = true;
+        }
     }
-    
-    std::string input_url = argv[1];
-    
+#else
+    // Linux/Unix: 检测stdin是否是管道
+    if (isatty(STDIN_FILENO)) {
+        is_pipe_input = false;
+    } else {
+        is_pipe_input = true;
+    }
+#endif
+
+    if (argc < 2) {
+        if (is_pipe_input) {
+            // 管道输入，使用pipe:协议
+            input_url = "pipe:";
+        } else {
+            print_usage(argv[0]);
+            return 1;
+        }
+    } else {
+        input_url = argv[1];
+        // 如果明确指定为pipe:或-，则视为管道输入
+        if (input_url == "pipe:" || input_url == "-") {
+            is_pipe_input = true;
+            input_url = "pipe:";
+        }
+    }
+
     std::cout << "视频播放器启动" << std::endl;
-    std::cout << "输入: " << input_url << std::endl;
-    
+    if (is_pipe_input) {
+        std::cout << "输入: 管道流（stdin）" << std::endl;
+    } else {
+        std::cout << "输入: " << input_url << std::endl;
+    }
+
     try {
         UniversalStreamPlayer player;
-        
+
         if (!player.initialize(input_url)) {
             std::cerr << "初始化失败" << std::endl;
             return 1;
